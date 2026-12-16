@@ -208,8 +208,8 @@ export function App() {
             setComposer={setComposer}
             onOpenChanges={() => setTab('changes')}
             stagedCount={staged.length}
-            claudeReady={config?.claude !== false}
-            geminiReady={config?.gemini !== false}
+            writerReady={config?.writer !== false}
+            reviewReady={config?.gemini !== false}
           />
         </div>
         {tab === 'files' && (

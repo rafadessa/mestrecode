@@ -26,8 +26,8 @@ interface ChatProps {
   setComposer: (value: string) => void;
   onOpenChanges: () => void;
   stagedCount: number;
-  claudeReady: boolean;
-  geminiReady: boolean;
+  writerReady: boolean;
+  reviewReady: boolean;
 }
 
 function ToolChip({ tool }: { tool: ToolActivity }) {
@@ -54,7 +54,7 @@ function ReviewCard({ review, onFix, disabled }: { review: Review; onFix: () => 
       {review.text && <Markdown text={review.text} />}
       {review.status === 'done' && review.text && (
         <button type="button" className="secondary" onClick={onFix} disabled={disabled}>
-          Corrigir com o Claude
+          Aplicar as correções
         </button>
       )}
     </div>
@@ -72,8 +72,8 @@ export function Chat({
   setComposer,
   onOpenChanges,
   stagedCount,
-  claudeReady,
-  geminiReady,
+  writerReady,
+  reviewReady,
 }: ChatProps) {
   const [busy, setBusy] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
@@ -97,7 +97,14 @@ export function Chat({
         if (m.id !== id) return m;
         switch (event) {
           case 'text':
-            return { ...m, text: m.text + String(data.delta || '') };
+            return { ...m, text: m.text + String(data.delta || ''), notice: undefined };
+          case 'status':
+            return data.phase === 'rate_limit'
+              ? {
+                  ...m,
+                  notice: `Aguardando o limite de requisições do Gemini (${Math.ceil(Number(data.wait_ms) / 1000)}s)…`,
+                }
+              : m;
           case 'tool_start':
             return {
               ...m,
@@ -223,11 +230,12 @@ export function Chat({
           <div className="empty">
             <h2>Olá! O que vamos construir?</h2>
             <p className="muted">
-              Peça uma alteração no repositório <b>{repo}</b>. O Claude escreve, o Gemini revisa e você aprova o commit.
+              Peça uma alteração no repositório <b>{repo}</b>. O Gemini escreve, outro modelo Gemini revisa e você aprova o
+              commit.
             </p>
             <div className="suggestions">
               {SUGGESTIONS.map((s) => (
-                <button key={s} type="button" className="suggestion" onClick={() => void send(s)} disabled={busy || !claudeReady}>
+                <button key={s} type="button" className="suggestion" onClick={() => void send(s)} disabled={busy || !writerReady}>
                   {s}
                 </button>
               ))}
@@ -250,6 +258,7 @@ export function Chat({
                 )}
                 {m.text && <Markdown text={m.text} />}
                 {m.streaming && !m.text && <div className="thinking">Pensando…</div>}
+                {m.notice && <div className="muted">{m.notice}</div>}
                 {m.review && (
                   <ReviewCard
                     review={m.review}
@@ -272,9 +281,9 @@ export function Chat({
               type="checkbox"
               checked={reviewEnabled}
               onChange={(e) => setReviewEnabled(e.target.checked)}
-              disabled={!geminiReady}
+              disabled={!reviewReady}
             />
-            Revisão do Gemini
+            Revisão automática
           </label>
           {stagedCount > 0 && (
             <button type="button" className="link" onClick={onOpenChanges}>
@@ -306,17 +315,14 @@ export function Chat({
               type="button"
               className="primary"
               onClick={() => void send(composer)}
-              disabled={!composer.trim() || !claudeReady}
+              disabled={!composer.trim() || !writerReady}
             >
               Enviar
             </button>
           )}
         </div>
 
-        {!claudeReady && <div className="alert warn">A chave da Anthropic ainda não foi configurada no servidor.</div>}
-        {claudeReady && !geminiReady && (
-          <div className="alert warn">A chave do Gemini não está configurada: a revisão automática está desativada.</div>
-        )}
+        {!writerReady && <div className="alert warn">A chave do Gemini ainda não foi configurada no servidor.</div>}
       </div>
     </div>
   );

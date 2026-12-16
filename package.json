@@ -1,7 +1,7 @@
 {
   "name": "mestrecode",
   "version": "1.0.0",
-  "description": "PWA de código: Claude escreve, o Gemini revisa e o GitHub grava.",
+  "description": "PWA de código: o Gemini escreve, outro modelo Gemini revisa e o GitHub grava.",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,7 +16,6 @@
     "icons": "node scripts/gen-icons.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.22.0",
     "@google/genai": "^3.11.0",
     "diff": "^9.0.0",
     "dotenv": "^18.0.10",

@@ -1,7 +1,7 @@
 {
   "name": "MestreCode",
   "short_name": "MestreCode",
-  "description": "Claude escreve, o Gemini revisa e o GitHub grava.",
+  "description": "O Gemini escreve, outro modelo Gemini revisa e o GitHub grava.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

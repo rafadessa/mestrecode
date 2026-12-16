@@ -9,12 +9,12 @@ export const config = {
   port: Number(env.PORT || 3000),
   appPassword: String(env.APP_PASSWORD || ''),
   jwtSecret: String(env.JWT_SECRET || ''),
-  anthropicApiKey: String(env.ANTHROPIC_API_KEY || '').trim(),
-  claudeModel: String(env.CLAUDE_MODEL || 'claude-opus-5-5').trim(),
-  claudeEffort: String(env.CLAUDE_EFFORT || 'high').trim(),
-  claudeFallbacks: String(env.CLAUDE_FALLBACKS || 'on').toLowerCase() !== 'off',
   geminiApiKey: String(env.GEMINI_API_KEY || '').trim(),
-  geminiModel: String(env.GEMINI_MODEL || 'gemini-3.1-pro-preview').trim(),
+  // Modelo que escreve o código e modelo que revisa. Os dois padrões fazem
+  // parte do nível gratuito do Google AI Studio.
+  geminiModel: String(env.GEMINI_MODEL || 'gemini-4-hydrogen').trim(),
+  geminiReviewModel: String(env.GEMINI_REVIEW_MODEL || 'gemini-3.8-flash').trim(),
+  geminiThinkingLevel: String(env.GEMINI_THINKING_LEVEL || '').trim(),
   githubToken: String(env.GITHUB_TOKEN || '').trim(),
   defaultRepo: String(env.GITHUB_REPO || 'rafadessa/mestrecode').trim(),
   githubApiBase: 'https://api.github.com',

@@ -1,5 +1,5 @@
-import Anthropic from '@anthropic-ai/sdk';
 import { config } from './config.js';
+import { getAI, callWithRetry } from './gemini.js';
 import { getRepoInfo, getTree, getFile, isValidPath, MAX_FILE_BYTES } from './github.js';
 
 const MAX_ITERATIONS = 25;
@@ -7,95 +7,63 @@ const MAX_TREE_ITEMS = 1500;
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_HISTORY_CHARS = 200000;
 
-let client = null;
+// Motivos de encerramento em que o modelo não pode continuar o turno.
+const BLOCKED_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
 
-function getClient() {
-  if (!client) client = new Anthropic({ apiKey: config.anthropicApiKey });
-  return client;
+export function writerConfigured() {
+  return Boolean(config.geminiApiKey);
 }
 
-export function claudeConfigured() {
-  return Boolean(config.anthropicApiKey);
-}
-
-export function describeClaudeError(err) {
-  if (err instanceof Anthropic.AuthenticationError) {
-    return 'Chave da Anthropic inválida. Confira ANTHROPIC_API_KEY no servidor.';
-  }
-  if (err instanceof Anthropic.PermissionDeniedError) {
-    return 'A chave da Anthropic não tem permissão para este modelo.';
-  }
-  if (err instanceof Anthropic.RateLimitError) {
-    return 'Limite de requisições da Anthropic atingido. Aguarde alguns instantes e tente de novo.';
-  }
-  if (err instanceof Anthropic.BadRequestError) {
-    return `Pedido recusado pela Anthropic: ${err.message}`;
-  }
-  if (err instanceof Anthropic.APIConnectionError) {
-    return 'Não foi possível conectar à Anthropic. Verifique a rede do servidor e tente de novo.';
-  }
-  if (err instanceof Anthropic.APIError) {
-    return `Erro da Anthropic (${err.status}): ${err.message}`;
-  }
-  return err?.message || 'Erro interno ao falar com o Claude.';
-}
-
-// Ferramentas do Claude. Com eager_input_streaming o conteúdo chega em partes
-// enquanto é gerado; por isso a entrada é validada aqui antes de executar.
+// Ferramentas do modelo que escreve. A API do Gemini entrega os argumentos de
+// cada chamada de uma só vez (não há streaming parcial), então a entrada é
+// validada aqui antes de executar.
 const TOOLS = [
   {
     name: 'list_files',
     description:
       'Lista os arquivos de código do repositório no GitHub. Chame esta ferramenta antes de ler ou alterar qualquer arquivo, para conhecer a estrutura do projeto.',
-    eager_input_streaming: true,
-    input_schema: {
-      type: 'object',
+    parameters: {
+      type: 'OBJECT',
       properties: {
         path_prefix: {
-          type: 'string',
+          type: 'STRING',
           description: 'Prefixo opcional para filtrar o resultado, por exemplo "server/" ou "client/src/".',
         },
       },
-      required: [],
-      additionalProperties: false,
     },
   },
   {
     name: 'read_file',
     description:
       'Lê o conteúdo completo de um arquivo do repositório. Chame antes de modificar um arquivo existente, para escrever o conteúdo novo sem perder nada do que já existe.',
-    eager_input_streaming: true,
-    input_schema: {
-      type: 'object',
+    parameters: {
+      type: 'OBJECT',
       properties: {
         path: {
-          type: 'string',
+          type: 'STRING',
           description: 'Caminho do arquivo relativo à raiz do repositório, por exemplo "server/index.js".',
         },
       },
       required: ['path'],
-      additionalProperties: false,
     },
   },
   {
     name: 'write_file',
     description:
       'Prepara a gravação de um arquivo no repositório. O conteúdo fica pendente até o usuário aprovar e confirmar o commit no GitHub. Chame uma vez por arquivo, sempre com o conteúdo completo do arquivo (nunca trechos ou reticências).',
-    eager_input_streaming: true,
-    input_schema: {
-      type: 'object',
+    parameters: {
+      type: 'OBJECT',
       properties: {
         path: {
-          type: 'string',
+          type: 'STRING',
           description: 'Caminho do arquivo relativo à raiz do repositório, por exemplo "server/index.js".',
         },
         content: {
-          type: 'string',
+          type: 'STRING',
           description: 'Conteúdo completo do arquivo, do primeiro ao último caractere.',
         },
       },
       required: ['path', 'content'],
-      additionalProperties: false,
     },
   },
 ];
@@ -130,17 +98,23 @@ function parseToolInput(name, input) {
   return null;
 }
 
-function buildMessages(repo, history, userMessage) {
-  const messages = [];
+function buildContents(repo, history, userMessage) {
+  const contents = [];
   for (const m of Array.isArray(history) ? history.slice(-MAX_HISTORY_MESSAGES) : []) {
-    const content = typeof m?.content === 'string' ? m.content.slice(0, MAX_HISTORY_CHARS) : '';
-    if (!content || (m.role !== 'user' && m.role !== 'assistant')) continue;
-    messages.push({ role: m.role, content });
+    const text = typeof m?.content === 'string' ? m.content.slice(0, MAX_HISTORY_CHARS) : '';
+    if (!text || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    contents.push({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text }] });
   }
-  // A API exige que a primeira mensagem seja do usuário.
-  while (messages.length && messages[0].role !== 'user') messages.shift();
-  messages.push({ role: 'user', content: `[Repositório: ${repo}]\n\n${userMessage}` });
-  return messages;
+  // A conversa precisa começar pelo usuário.
+  while (contents.length && contents[0].role !== 'user') contents.shift();
+  contents.push({ role: 'user', parts: [{ text: `[Repositório: ${repo}]\n\n${userMessage}` }] });
+  return contents;
+}
+
+function functionResponse(call, payload) {
+  const response = { name: call.name, response: payload };
+  if (call.id) response.id = call.id;
+  return { functionResponse: response };
 }
 
 async function executeTool(ctx, name, input, toolId) {
@@ -225,11 +199,9 @@ async function executeTool(ctx, name, input, toolId) {
   return { isError: true, content: `Ferramenta desconhecida: ${name}` };
 }
 
-// Executa um turno completo do Claude: pode chamar ferramentas várias vezes e
-// só termina quando o modelo responde sem pedir nenhuma.
-export async function runClaudeTurn({ repo, history, userMessage, emit, signal }) {
-  const anthropic = getClient();
-
+// Executa um turno completo do modelo que escreve: pode chamar ferramentas várias
+// vezes e só termina quando responde sem pedir nenhuma.
+export async function runWriterTurn({ repo, history, userMessage, emit, signal }) {
   const info = await getRepoInfo(repo);
   if (!info.ok) throw new Error(`Não foi possível acessar o repositório ${repo}: ${info.error}`);
 
@@ -243,118 +215,101 @@ export async function runClaudeTurn({ repo, history, userMessage, emit, signal }
     emit,
   };
 
-  const messages = buildMessages(repo, history, userMessage);
+  const contents = buildContents(repo, history, userMessage);
   const usage = { input_tokens: 0, output_tokens: 0 };
   let stopReason = 'end_turn';
   let finalText = '';
-  let jsonRetries = 0;
+  let finished = false;
 
-  for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
-    const params = {
-      model: config.claudeModel,
-      max_tokens: 64000,
-      system: SYSTEM_PROMPT,
-      tools: TOOLS,
-      thinking: { type: 'adaptive' },
-      output_config: { effort: config.claudeEffort },
-      cache_control: { type: 'ephemeral' },
-      messages,
-    };
+  for (let iteration = 0; iteration < MAX_ITERATIONS && !finished; iteration++) {
+    const stream = await callWithRetry(
+      () =>
+        getAI().models.generateContentStream({
+          model: config.geminiModel,
+          contents,
+          config: {
+            systemInstruction: SYSTEM_PROMPT,
+            tools: [{ functionDeclarations: TOOLS }],
+            abortSignal: signal,
+            ...(config.geminiThinkingLevel ? { thinkingConfig: { thinkingLevel: config.geminiThinkingLevel } } : {}),
+          },
+        }),
+      { emit, signal },
+    );
 
-    const stream = config.claudeFallbacks
-      ? anthropic.beta.messages.stream(
-          { ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' },
-          { signal },
-        )
-      : anthropic.messages.stream(params, { signal });
-
-    let currentToolId = null;
-    let message;
-    try {
-      for await (const event of stream) {
-        if (event.type === 'content_block_start') {
-          if (event.content_block.type === 'tool_use') {
-            currentToolId = event.content_block.id;
-            emit('tool_start', { id: currentToolId, name: event.content_block.name });
-          }
-        } else if (event.type === 'content_block_delta') {
-          if (event.delta.type === 'text_delta') {
-            emit('text', { delta: event.delta.text });
-          } else if (event.delta.type === 'input_json_delta' && currentToolId) {
-            emit('tool_input', { id: currentToolId, delta: event.delta.partial_json });
-          }
-        } else if (event.type === 'content_block_stop') {
-          currentToolId = null;
+    // As partes voltam ao modelo exatamente como vieram (inclusive assinaturas de
+    // raciocínio), então são guardadas sem modificar.
+    const turn = { parts: [], text: '', calls: [], finishReason: null, blocked: null };
+    let lastUsage = null;
+    for await (const chunk of stream) {
+      if (chunk.promptFeedback?.blockReason) turn.blocked = chunk.promptFeedback.blockReason;
+      if (chunk.usageMetadata) lastUsage = chunk.usageMetadata;
+      const candidate = chunk.candidates?.[0];
+      if (!candidate) continue;
+      if (candidate.finishReason) turn.finishReason = candidate.finishReason;
+      for (const part of candidate.content?.parts || []) {
+        turn.parts.push(part);
+        if (part.thought) continue;
+        if (typeof part.text === 'string' && part.text) {
+          turn.text += part.text;
+          emit('text', { delta: part.text });
         }
+        if (part.functionCall) turn.calls.push(part.functionCall);
       }
-      message = await stream.finalMessage();
-      jsonRetries = 0;
-    } catch (err) {
-      // Entrada de ferramenta que não pôde ser lida ou conexão que caiu no meio:
-      // repete o turno um número limitado de vezes. Erros da API são repassados.
-      if (err instanceof Anthropic.APIError || jsonRetries++ >= 2) throw err;
-      console.error('[CLAUDE] Entrada de ferramenta inválida ou conexão interrompida; repetindo o turno.');
-      continue;
     }
 
-    usage.input_tokens += message.usage?.input_tokens || 0;
-    usage.output_tokens += message.usage?.output_tokens || 0;
-    stopReason = message.stop_reason || 'end_turn';
+    usage.input_tokens += lastUsage?.promptTokenCount || 0;
+    usage.output_tokens += (lastUsage?.candidatesTokenCount || 0) + (lastUsage?.thoughtsTokenCount || 0);
 
-    if (message.stop_reason === 'refusal') {
-      const category = message.stop_details?.category || 'não informada';
-      emit('refusal', { category });
+    if (turn.blocked || BLOCKED_REASONS.has(turn.finishReason)) {
+      stopReason = 'refusal';
+      emit('refusal', { category: turn.blocked || turn.finishReason });
       break;
     }
 
-    if (message.stop_reason === 'pause_turn') {
-      messages.push({ role: 'assistant', content: message.content });
-      continue;
-    }
-
-    const toolUses = message.content.filter((b) => b.type === 'tool_use');
-    if (toolUses.length === 0) {
-      finalText = message.content
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join('');
+    if (turn.calls.length === 0) {
+      finalText = turn.text;
+      stopReason = turn.finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn';
+      finished = true;
       break;
     }
 
     // Uma entrada cortada pelo limite de tokens costuma parecer válida: não execute.
-    if (message.stop_reason === 'max_tokens') {
+    if (turn.finishReason === 'MAX_TOKENS') {
       throw new Error('A alteração ficou grande demais para uma única resposta. Peça a mudança em partes menores.');
     }
 
-    messages.push({ role: 'assistant', content: message.content });
+    contents.push({ role: 'model', parts: turn.parts });
 
-    const results = [];
-    for (const tool of toolUses) {
-      const parsed = parseToolInput(tool.name, tool.input);
+    const responses = [];
+    for (const [index, call] of turn.calls.entries()) {
+      const toolId = call.id || `call_${iteration}_${index}`;
+      const name = call.name || '';
+      emit('tool_start', { id: toolId, name });
+
+      const parsed = parseToolInput(name, call.args);
       if (!parsed) {
-        results.push({
-          type: 'tool_result',
-          tool_use_id: tool.id,
-          is_error: true,
-          content: JSON.stringify({ INVALID_JSON: JSON.stringify(tool.input) }),
-        });
+        emit('tool_result', { id: toolId, name, ok: false, summary: 'argumentos inválidos' });
+        responses.push(
+          functionResponse(call, {
+            error: `Argumentos inválidos para ${name || 'a ferramenta'}. Chame de novo com os campos corretos.`,
+          }),
+        );
         continue;
       }
+
       let out;
       try {
-        out = await executeTool(ctx, tool.name, parsed, tool.id);
+        out = await executeTool(ctx, name, parsed, toolId);
       } catch (err) {
-        out = { isError: true, content: `Erro ao executar ${tool.name}: ${err.message}` };
+        out = { isError: true, content: `Erro ao executar ${name}: ${err.message}` };
       }
-      results.push({
-        type: 'tool_result',
-        tool_use_id: tool.id,
-        ...(out.isError ? { is_error: true } : {}),
-        content: out.content,
-      });
+      responses.push(functionResponse(call, out.isError ? { error: out.content } : { output: out.content }));
     }
-    messages.push({ role: 'user', content: results });
+    contents.push({ role: 'user', parts: responses });
   }
+
+  if (!finished && stopReason !== 'refusal') stopReason = 'max_iterations';
 
   return {
     stopReason,

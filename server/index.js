@@ -15,8 +15,8 @@ import {
   getFile,
   commitFiles,
 } from './github.js';
-import { runClaudeTurn, claudeConfigured, describeClaudeError } from './claude.js';
-import { streamGeminiReview, geminiConfigured } from './gemini.js';
+import { runWriterTurn, writerConfigured } from './writer.js';
+import { streamGeminiReview, geminiConfigured, describeGeminiError } from './gemini.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(here, '../dist');
@@ -40,7 +40,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     configured: {
-      claude: claudeConfigured(),
+      writer: writerConfigured(),
       gemini: geminiConfigured(),
       github: githubConfigured(),
     },
@@ -57,9 +57,9 @@ app.get('/api/auth/me', requireAuth, (req, res) => res.json({ ok: true }));
 app.get('/api/config', requireAuth, (req, res) => {
   res.json({
     defaultRepo: config.defaultRepo,
-    claudeModel: config.claudeModel,
-    geminiModel: config.geminiModel,
-    claude: claudeConfigured(),
+    writerModel: config.geminiModel,
+    reviewModel: config.geminiReviewModel,
+    writer: writerConfigured(),
     gemini: geminiConfigured(),
     github: githubConfigured(),
   });
@@ -116,7 +116,7 @@ app.post('/api/repos/:owner/:repo/commit', requireAuth, async (req, res) => {
   return res.json(r.data);
 });
 
-// Conversa com o Claude (escreve) e, em seguida, com o Gemini (revisa).
+// Conversa com o Gemini (escreve) e, em seguida, com outro modelo Gemini (revisa).
 // A resposta chega em tempo real por Server-Sent Events.
 app.post('/api/chat', requireAuth, async (req, res) => {
   const { repo, message, history, review } = req.body || {};
@@ -125,8 +125,8 @@ app.post('/api/chat', requireAuth, async (req, res) => {
   if (!userMessage || userMessage.length > 100000) {
     return res.status(400).json({ error: 'Mensagem vazia ou longa demais.' });
   }
-  if (!claudeConfigured()) {
-    return res.status(503).json({ error: 'ANTHROPIC_API_KEY não configurada no servidor.' });
+  if (!writerConfigured()) {
+    return res.status(503).json({ error: 'GEMINI_API_KEY não configurada no servidor.' });
   }
 
   res.writeHead(200, {
@@ -155,19 +155,24 @@ app.post('/api/chat', requireAuth, async (req, res) => {
   }, 15000);
 
   try {
-    emit('status', { phase: 'claude' });
-    const result = await runClaudeTurn({
+    emit('status', { phase: 'writer' });
+    const result = await runWriterTurn({
       repo,
       history,
       userMessage,
       emit,
       signal: controller.signal,
     });
-    emit('claude_done', {
+    emit('writer_done', {
       stop_reason: result.stopReason,
       usage: result.usage,
       staged: result.staged.length,
     });
+    if (result.stopReason === 'max_iterations' && !closed) {
+      emit('error', {
+        message: `O modelo não concluiu o turno após ${25} etapas. As mudanças já preparadas continuam pendentes; peça o restante em uma nova mensagem.`,
+      });
+    }
 
     const wantsReview = review !== false;
     const hasCode = result.staged.length > 0 || /```/.test(result.finalText);
@@ -181,21 +186,22 @@ app.post('/api/chat', requireAuth, async (req, res) => {
         try {
           await streamGeminiReview({
             userMessage,
-            claudeText: result.finalText,
+            writerText: result.finalText,
             stagedFiles: result.staged,
             emit,
+            signal: controller.signal,
           });
           emit('review_done', {});
         } catch (err) {
           console.error('[GEMINI]', err);
-          emit('review_error', { message: `Falha na revisão do Gemini: ${err.message}` });
+          emit('review_error', { message: describeGeminiError(err) });
         }
       }
     }
     emit('done', {});
   } catch (err) {
     console.error('[CHAT]', err);
-    if (!closed) emit('error', { message: describeClaudeError(err) });
+    if (!closed) emit('error', { message: describeGeminiError(err) });
   } finally {
     clearInterval(heartbeat);
     if (!res.writableEnded) res.end();
@@ -238,7 +244,7 @@ app.use((err, req, res, next) => {
 
 app.listen(config.port, () => {
   console.log(`🚀 MestreCode rodando na porta ${config.port}`);
-  console.log(`   Claude: ${claudeConfigured() ? config.claudeModel : 'não configurado'}`);
-  console.log(`   Gemini: ${geminiConfigured() ? config.geminiModel : 'não configurado'}`);
+  console.log(`   Escrita: ${writerConfigured() ? config.geminiModel : 'não configurado'}`);
+  console.log(`   Revisão: ${geminiConfigured() ? config.geminiReviewModel : 'não configurado'}`);
   console.log(`   GitHub: ${githubConfigured() ? config.defaultRepo : 'não configurado'}`);
 });

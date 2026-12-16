@@ -19,6 +19,7 @@ export interface ChatMessage {
   text: string;
   tools?: ToolActivity[];
   review?: Review;
+  notice?: string;
   error?: string;
   streaming?: boolean;
 }
@@ -47,9 +48,9 @@ export type Tab = 'chat' | 'files' | 'changes';
 
 export interface AppConfig {
   defaultRepo: string;
-  claudeModel: string;
-  geminiModel: string;
-  claude: boolean;
+  writerModel: string;
+  reviewModel: string;
+  writer: boolean;
   gemini: boolean;
   github: boolean;
 }

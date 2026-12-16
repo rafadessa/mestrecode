@@ -27,7 +27,7 @@ export function Login({ onSuccess }: { onSuccess: () => void }) {
       <form className="login-card" onSubmit={(e) => void submit(e)}>
         <img src="/icons/icon-192.png" alt="" className="login-icon" />
         <h1>MestreCode</h1>
-        <p className="muted">Claude escreve, o Gemini revisa e o GitHub grava.</p>
+        <p className="muted">O Gemini escreve, outro modelo Gemini revisa e o GitHub grava.</p>
         <input
           type="password"
           value={password}
